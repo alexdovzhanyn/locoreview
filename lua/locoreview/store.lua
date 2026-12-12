@@ -83,6 +83,7 @@ function M.update(items, id, fields)
   local next = util.deepcopy(items or {})
   for _, item in ipairs(next) do
     if item.id == id then
+      if item.status ~= "open" and fields and fields.status == "open" then item.assigned_to = nil end
       for key, value in pairs(fields or {}) do
         item[key] = value
       end
@@ -143,6 +144,7 @@ function M.transition(items, id, new_status)
       if not types.is_valid_transition(item.status, new_status) then
         return nil, string.format("invalid transition: %s -> %s", item.status, tostring(new_status))
       end
+      if new_status == "open" then item.assigned_to = nil end
       item.status = new_status
       item.updated_at = util.now_utc()
       return next, item

@@ -1,7 +1,51 @@
 local M = {}
+local replies = require("locoreview.replies")
 local api = vim.api
 local ui = require("locoreview.ui")
 local runs = require("locoreview.runs")
+local config = require("locoreview.config")
+
+local access = {
+  Codex = "Workspace writes · No approval prompts",
+  Cursor = "Force and trust enabled (--force --trust)",
+  Claude = "Accepts file edits (acceptEdits)",
+}
+
+local function describe(agent)
+  for _, preset in ipairs(config.defaults.agents) do
+    if vim.deep_equal(agent.command, preset.command) then
+      return agent.name .. " · " .. access[preset.name]
+    end
+  end
+  local words = {}
+  for _, arg in ipairs(agent.command) do
+    table.insert(words, arg:match("^[%w_./%-]+$") and arg or vim.json.encode(arg))
+  end
+  return agent.name .. " · Access unknown · " .. table.concat(words, " ")
+end
+
+-- Only legacy assignments without a thread need a local history lookup.
+local function pending_reviews(ctx, entries)
+  local latest = {}
+  local assigned = {}
+  for _, entry in ipairs(entries) do
+    local item = entry.item
+    latest[item.id] = replies.pending(item)
+    if not item.thread and item.status == "open" then assigned[item.id] = item.assigned_to end
+  end
+  if not ctx or not next(assigned) then return latest end
+  for _, run in ipairs(runs.history(ctx)) do
+    if run.review_file == ctx.review_file and not runs.is_active(run) then
+      for _, comment in ipairs(run.comments) do
+        if not comment.thread and assigned[comment.id] == run.agent and run.status == "finished" then
+          latest[comment.id] = run.id
+        end
+        assigned[comment.id] = nil
+      end
+    end
+  end
+  return latest
+end
 
 -- One-off commands use the same executable/argument contract as Lua config.
 local function command_args(command)
@@ -30,10 +74,24 @@ local function command_args(command)
   return argv
 end
 
-function M.open(owner, entries, path, ctx, active, on_launch)
-  local agents = require("locoreview.config").get().agents
+function M.open(owner, entries, path, ctx, active, on_launch, options)
+  options = options or {}
+  local prompt_options = { instructions = options.instructions, threads = {}, previous = {} }
+  local agents = config.get().agents
+  local action = #agents == 0 and "Enter command…" or #agents == 1 and ("Run " .. agents[1].name) or "Choose agent…"
   local review_path = ctx and ctx.review_file or path
-  local rows, previous_file = {}, nil
+  local initial = runs.by_comment(active, review_path)
+  local pending = pending_reviews(ctx, entries)
+  local rows = { { text = ctx and ("Checkout  " .. vim.fn.strtrans(ctx.root)) or "No Git checkout · Copy only" } }
+  if not ctx then
+    action = "Unavailable"
+  elseif #agents == 1 then
+    table.insert(rows, { text = "Agent     " .. describe(agents[1]) })
+  elseif #agents == 0 then
+    table.insert(rows, { text = "Custom command · Access unknown" })
+  end
+  local first_comment = #rows + 2
+  local previous_file
   for _, entry in ipairs(entries) do
     if entry.file ~= previous_file then
       if previous_file then table.insert(rows, { text = "" }) end
@@ -41,14 +99,21 @@ function M.open(owner, entries, path, ctx, active, on_launch)
       previous_file = entry.file
     end
     local item = entry.item
+    prompt_options.threads[item.id] = item.thread
+    if options.selected and options.selected[item.id] and item.replies then
+      prompt_options.previous[item.id] = replies.latest(item)
+    end
     local first = entry.line or item.line
     local location = "L" .. first
     if item.end_line and item.end_line > item.line then
       location = location .. "–" .. (first + item.end_line - item.line)
     end
     if item.line_ref == "old" then location = location .. " (old)" end
+    local checked = item.status == "open" and not (entry.placement or initial[item.id] or pending[item.id])
+    if options.selected then checked = options.selected[item.id] end
     table.insert(rows, {
-      id = item.id, item = item, checked = true,
+      id = item.id, item = item, placement = entry.placement,
+      checked = checked,
       text = string.format("%s  %s  %-7s", item.id, location, item.status),
       issue = item.issue:match("[^\n]*"),
     })
@@ -63,15 +128,16 @@ function M.open(owner, entries, path, ctx, active, on_launch)
     local available_height = api.nvim_win_get_height(owner) - vim.fn.getwininfo(owner)[1].winbar
     local width = math.max(1, math.min(96, available_width - 4))
     local content_height = math.max(2, available_height - 6)
-    local height = math.min(#rows, math.ceil(content_height / 2))
+    local height = math.min(#rows, content_height - 1, math.max(first_comment, math.ceil(content_height / 2)))
     local preview_height = math.max(1, math.min(12, content_height - height))
     local top = math.max(0, math.floor((available_height - height - preview_height - 4) / 2))
-    local footer = width >= 15 and " Ctrl-R Submit " or " Ctrl-R "
+    local launch_hint = " Ctrl-R " .. action
+    local footer = launch_hint .. " "
     for _, hint in ipairs({
       " · j/k move · Space toggle · a all/none · Ctrl-C cancel",
       " · Space toggle · a all/none", " · Space toggle", "",
     }) do
-      local candidate = " Ctrl-R Submit · Ctrl-S Copy" .. hint .. " "
+      local candidate = launch_hint .. " · Ctrl-S Copy" .. hint .. " "
       if vim.fn.strdisplaywidth(candidate) <= width then footer = candidate; break end
     end
     local list = {
@@ -81,7 +147,7 @@ function M.open(owner, entries, path, ctx, active, on_launch)
     }
     local preview = vim.tbl_extend("force", list, {
       row = top + height + 2, height = preview_height, title = " Prompt preview ",
-      footer = width >= 30 and " Tab switch · j/k scroll preview " or " Tab switch ",
+      footer = width >= 48 and " i Instructions · Tab switch · j/k scroll preview " or " i Instructions · Tab ",
     })
     return list, preview
   end
@@ -104,17 +170,23 @@ function M.open(owner, entries, path, ctx, active, on_launch)
       if row.id then prefix = row.checked and "  [x] " or "  [ ] " end
       local run = row.id and by_comment[row.id]
       local assignment = row.item and row.item.assigned_to
-      if run then assignment = ("%s #%d running"):format(run.agent, run.id) end
+      local last = pending[row.id]
+      if run then
+        assignment = ("%s #%d %s"):format(run.agent, run.id, run.status)
+      elseif last then
+        assignment = ("%s #%d · Awaiting review"):format(assignment, last)
+      end
       local badge = assignment and ("  " .. assignment .. " ·") or ""
-      table.insert(lines, prefix .. row.text .. badge .. (row.issue and ("  " .. row.issue) or ""))
+      local placement = row.placement and ("  " .. row.placement) or ""
+      table.insert(lines, prefix .. row.text .. placement .. badge .. (row.issue and ("  " .. row.issue) or ""))
       if row.checked then table.insert(ids, row.id) end
     end
     vim.bo[buf].modifiable = true
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
-    api.nvim_win_set_config(win, { title = string.format(" Agent handoff · %d of %d selected ", #ids, #entries) })
+    api.nvim_win_set_config(win, { title = string.format(" %s · %d of %d selected ", options.title or "Agent handoff", #ids, #entries) })
     api.nvim_win_set_cursor(win, cursor)
-    local next_prompt = #ids > 0 and runs.handoff(ids, review_path, ctx, active) or ""
+    local next_prompt = #ids > 0 and runs.handoff(ids, review_path, ctx, active, nil, prompt_options) or ""
     if next_prompt ~= prompt then
       prompt = next_prompt
       local text = prompt ~= "" and prompt or "Select a comment to preview the handoff."
@@ -167,11 +239,12 @@ function M.open(owner, entries, path, ctx, active, on_launch)
     render()
   end, opts)
   local function submit()
+    if not ctx then return ui.notify("Open a Git checkout to launch an agent") end
     if #ids == 0 then return ui.notify("Select at least one comment to submit") end
     local selected, confirmed = vim.deepcopy(ids), {}
     local function launch(agent)
       if not agent or closing or not api.nvim_win_is_valid(win) then return end
-      local run, err = runs.launch(ctx, agent, selected, confirmed)
+      local run, err = runs.launch(ctx, agent, selected, confirmed, prompt_options)
       if not run then
         if type(err) == "table" then
           ui.prompt_confirm("Already assigned to " .. err.message .. ". Launch anyway?", function(yes)
@@ -190,12 +263,12 @@ function M.open(owner, entries, path, ctx, active, on_launch)
       ui.notify(("Started %s #%d on %s"):format(agent.name, run.id, table.concat(selected, ", ")))
     end
     local function custom_command()
-      vim.ui.input({ prompt = "Agent command for this run (reads stdin): ", completion = "shellcmd" }, function(command)
+      vim.ui.input({ prompt = "Command (access unknown, reads stdin): ", completion = "shellcmd" }, function(command)
         if not command or vim.trim(command) == "" then return end
         local argv, err = command_args(command)
         if not argv then return ui.notify(err, vim.log.levels.WARN) end
         local agent = { name = vim.fs.basename(argv[1]), command = argv }
-        local options, invalid = require("locoreview.config").normalize({ agents = { agent } })
+        local options, invalid = config.normalize({ agents = { agent } })
         if not options then return ui.notify(invalid, vim.log.levels.WARN) end
         launch(options.agents[1])
       end)
@@ -207,13 +280,22 @@ function M.open(owner, entries, path, ctx, active, on_launch)
     else
       local custom = { name = "Custom command…" }
       local choices = vim.list_extend(vim.list_slice(agents), { custom })
-      vim.ui.select(choices, { prompt = "Run handoff with", format_item = function(agent) return agent.name end }, function(agent)
+      vim.ui.select(choices, { prompt = "Run handoff with", format_item = function(agent)
+        return agent == custom and "Custom command… · Access unknown" or describe(agent)
+      end }, function(agent)
         if agent == custom then custom_command() else launch(agent) end
       end)
     end
   end
   for _, pane in ipairs({ buf, preview_buf }) do
     local maps = { buffer = pane, silent = true, nowait = true }
+    vim.keymap.set("n", "i", function()
+      vim.ui.input({ prompt = "Instructions for selected comments: ", default = prompt_options.instructions or "" }, function(value)
+        if value == nil or closing or not api.nvim_win_is_valid(win) then return end
+        prompt_options.instructions = vim.trim(value) ~= "" and value or nil
+        render()
+      end)
+    end, maps)
     vim.keymap.set("n", "<C-r>", submit, maps)
     vim.keymap.set("n", "<C-s>", copy, maps)
     vim.keymap.set("n", "<Tab>", function()
@@ -241,9 +323,17 @@ function M.open(owner, entries, path, ctx, active, on_launch)
     api.nvim_del_augroup_by_id(group)
   end })
   render()
-  api.nvim_win_set_cursor(win, { 2, 0 }) -- The first row is the file heading.
+  if options.selected then
+    for i, row in ipairs(rows) do
+      if row.checked then first_comment = i; break end
+    end
+  end
+  api.nvim_win_set_cursor(win, { first_comment, 0 })
   return win, function(current)
-    if not closing and api.nvim_win_is_valid(win) and api.nvim_win_is_valid(preview_win) then active = current; render() end
+    if not closing and api.nvim_win_is_valid(win) and api.nvim_win_is_valid(preview_win) then
+      active, pending = current, pending_reviews(ctx, entries)
+      render()
+    end
   end
 end
 

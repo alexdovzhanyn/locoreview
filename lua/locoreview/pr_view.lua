@@ -1,5 +1,6 @@
 -- A read-only diff with source locations and review comments.
 local M = {}
+local replies = require("locoreview.replies")
 local anchor = require("locoreview.anchor")
 local card = require("locoreview.card")
 local git = require("locoreview.git")
@@ -8,6 +9,7 @@ local fs = require("locoreview.fs")
 local store = require("locoreview.store")
 local ui = require("locoreview.ui")
 local runs = require("locoreview.runs")
+local progress = require("locoreview.progress")
 
 local state = { buf = nil, win = nil, base = nil, rows = {}, files = {}, hunks = {} }
 local ns = vim.api.nvim_create_namespace("locoreview.pr")
@@ -94,11 +96,44 @@ local card_ns = vim.api.nvim_create_namespace("locoreview.pr.cards")
 
 local frames = { "⠋", "⠙", "⠹", "⠸" }
 
-local function winbar(count)
-  local status = count > 0 and (" (%d active)"):format(count) or ""
-  return " Diff review  ·  %@v:lua.require'locoreview.pr_view'.show_handoff@H Agent handoff%T"
-    .. "  ·  %@v:lua.require'locoreview.pr_view'.show_runs@A Runs" .. status .. "%T"
-    .. "  ·  %@v:lua.require'locoreview.pr_view'.show_help@? Commands%T"
+local function ready(item)
+  return not state.active[item.id] and replies.pending(item)
+end
+
+local function update_bar()
+  if not M.is_open() or not state.contexts then return end
+  local row = vim.api.nvim_win_get_cursor(state.win)[1]
+  local ctx = state.contexts[row] or {}
+  local width = vim.api.nvim_win_get_width(state.win)
+  local path = ctx.file or "Diff review"
+  local base = state.base and state.base .. "...HEAD" or "HEAD → Working tree"
+  local count = #(state.registry_runs or {})
+  local active = count > 0 and (" (%d active)"):format(count) or ""
+  local function link(action, label)
+    return "%@v:lua.require'locoreview.pr_view'.show_" .. action .. "@" .. label .. "%T"
+  end
+  local right, available = "", width - vim.fn.strdisplaywidth(path) - 2
+  local function add(text, action)
+    local size = vim.fn.strdisplaywidth(text) + 3
+    if available < size then return end
+    available = available - size
+    right = " · " .. (action and link(action, text) or text:gsub("%%", "%%%%")) .. right
+  end
+  add("? Commands", "help")
+  add(base)
+  add("A Runs" .. active, "runs")
+  add("H Agent handoff", "handoff")
+  if ctx.placement then
+    add(ctx.placement == "Needs reattachment" and "On replacement line press r" or "go Open source")
+    add(ctx.placement)
+  elseif ctx.index then
+    add(("%d/%d"):format(ctx.index, #state.files))
+    add(("+%d -%d"):format(ctx.added, ctx.removed))
+  end
+  if state.pending > 0 then add(state.pending .. " ready") end
+  add(state.open_count .. " open")
+  local bar = " %<" .. path:gsub("%%", "%%%%") .. "%=" .. right
+  if vim.wo[state.win].winbar ~= bar then vim.wo[state.win].winbar = bar end
 end
 
 local function assignment(item)
@@ -107,7 +142,10 @@ local function assignment(item)
   if run then
     if label ~= "" and label ~= run.agent then label = label .. " · " .. run.agent
     else label = run.agent end
-    label = ("%s · %s #%d running"):format(label, frames[state.frame], run.id)
+    label = ("%s · %s #%d %s"):format(label, frames[state.frame], run.id, run.status)
+  end
+  if ready(item) then
+    label = "Ready for review"
   end
   return label ~= "" and (" · " .. label) or ""
 end
@@ -122,7 +160,10 @@ local function draw_row(row)
   local opts = { id = row }
   if items then
     opts.virt_lines = {}
-    for _, item in ipairs(items) do card.append(opts.virt_lines, item, state.width, assignment(item)) end
+    local compact = state.compact and state.expanded ~= row
+    for _, item in ipairs(items) do
+      card.append(opts.virt_lines, item, state.width, assignment(item), compact)
+    end
   else
     local label = assignment(state.rows[row].comments[1])
     if label == "" then
@@ -165,14 +206,55 @@ local function draw_cards()
   if not M.is_open() or not state.positions then return end
   state.width = vim.api.nvim_win_get_width(state.win) - vim.fn.getwininfo(state.win)[1].textoff
   vim.api.nvim_buf_clear_namespace(state.buf, card_ns, 0, -1)
+  state.expanded = vim.api.nvim_win_get_cursor(state.win)[1]
   state.row_frames = {}
   local rows = {}
+  state.pending, state.assigned = 0, 0
   for id, entry in pairs(state.positions) do
+    if ready(entry.item) then state.pending = state.pending + 1 end
+    if entry.item.status == "open" and (state.active[id] or entry.item.assigned_to) then
+      state.assigned = state.assigned + 1
+    end
+    -- Outside-diff rows gain a card when their first reply arrives.
+    if entry.placement then
+      state.cards[entry.row] = entry.item.replies and { entry.item } or nil
+    end
     rows[entry.row] = true
     if state.active[id] then state.row_frames[entry.row] = {} end
   end
   for row in pairs(rows) do draw_row(row) end
+  update_bar()
   update_animation()
+end
+
+-- Compare registry snapshots so polling and manual refresh share one notification
+-- path. A short run may start and finish entirely between two polls.
+local function notify_completed(ctx, registry)
+  local previous = state.observed
+  state.observed = { dir = ctx.dir, last_id = registry.last_id, runs = registry.runs }
+  if not previous or previous.dir ~= ctx.dir then return end
+  local ended = {}
+  for _, run in ipairs(previous.runs) do ended[run.id] = true end
+  if registry.last_id > previous.last_id + 100 then
+    -- Avoid iterating a sparse or manually edited registry by ID.
+    for _, run in ipairs(runs.history(ctx)) do
+      if run.id > previous.last_id then ended[run.id] = true end
+    end
+  else
+    for id = previous.last_id + 1, registry.last_id do ended[id] = true end
+  end
+  for _, run in ipairs(registry.runs) do ended[run.id] = nil end
+  for id in pairs(ended) do
+    local run = runs.record(runs.directory(ctx, id))
+    if run and not runs.is_active(run) and run.status ~= "starting" then
+      local count = 0
+      for _, result in pairs(run.results or {}) do
+        if result.outcome then count = count + 1 end
+      end
+      ui.notify(("%s #%d %s · %d %s · A Runs in diff"):format(
+        run.agent, id, run.status, count, count == 1 and "reply" or "replies"))
+    end
+  end
 end
 
 local function sync_runs(force)
@@ -182,19 +264,22 @@ local function sync_runs(force)
   local stamp = stat and table.concat({ stat.ino, stat.mtime.sec, stat.mtime.nsec, stat.size }, "/") or ""
   if not force and state.registry_stamp == stamp and not runs.has_interrupted_run(state.registry_runs or {}) then return end
   local registry, err = runs.registry(ctx)
-  if registry and runs.has_interrupted_run(registry.runs) then registry, err = runs.reconcile(ctx) end
+  local interrupted = registry and runs.has_interrupted_run(registry.runs)
+  if interrupted then registry, err = runs.reconcile(ctx) end
   if not registry then
     ui.notify(err, vim.log.levels.ERROR)
-    registry = { runs = {} }
+    return
   end
+  notify_completed(ctx, registry)
   state.registry_stamp, state.registry_runs = stamp, registry.runs
   state.active = runs.by_comment(registry.runs, ctx.review_file)
-  vim.wo[state.win].winbar = winbar(#registry.runs)
-  if not force then
-    -- Another editor can change ownership without changing this diff.
+  if not force or interrupted then
+    -- A worker or recovery can change the latest attempt without changing the diff.
     for _, item in ipairs(store.load(ctx.review_file) or {}) do
       local entry = state.positions[item.id]
-      if entry then entry.item.assigned_to = item.assigned_to end
+      if entry then
+        entry.item.assigned_to, entry.item.thread, entry.item.replies = item.assigned_to, item.thread, item.replies
+      end
     end
   end
   if state.update_handoff then state.update_handoff(registry.runs) end
@@ -203,7 +288,10 @@ end
 
 local function attach_maps()
   local map
-  map, state.help = require("locoreview.help").attach(state.win, "Diff commands")
+  map, state.help = require("locoreview.help").attach(state.win, function()
+    return ("Diff commands · %d open · %d assigned · %d ready"):format(
+      state.open_count or 0, state.assigned or 0, state.pending or 0)
+  end)
   map("c", function()
     local loc = location()
     if not loc then return ui.notify("Place the cursor on a diff line or review comment") end
@@ -220,8 +308,49 @@ local function attach_maps()
   map("f", function() act(false) end, "Resolve or reopen comment")
   map("r", reattach, "Reattach comment here")
   map("L", function() vim.cmd("ReviewList") end, "Browse all review comments")
-  map("H", M.show_handoff, "Agent handoff")
-  map("A", M.show_runs, "Agent runs")
+  local function with_reply(prompt, callback, fallback)
+    local loc, candidates = location(), {}
+    for _, item in ipairs(loc and loc.comments or {}) do
+      if item.replies then table.insert(candidates, item) end
+    end
+    if #candidates == 0 and fallback then return fallback() end
+    choose(candidates, prompt, function(item) callback(item, replies.latest(item)) end)
+  end
+  map("H", function()
+    with_reply("Send back", function(item)
+      M.show_handoff({ selected = { [item.id] = true }, title = "Send back · i Instructions" })
+    end, M.show_handoff)
+  end, "Agent handoff or send back")
+  local function linked_run(transcript)
+    with_reply("Choose linked run", function(_, reply)
+      local run = state.ctx and runs.record(runs.directory(state.ctx, reply.run))
+      if not run or run.uid ~= reply.uid or run.review_file ~= state.ctx.review_file then
+        return ui.notify("Transcript unavailable in this checkout")
+      end
+      state.runs_win = require("locoreview.run_view").open(state.win, state.ctx, reply.run, transcript)
+    end, not transcript and M.show_runs)
+  end
+  map("A", function() linked_run(false) end, "Agent runs")
+  map("T", function() linked_run(true) end, "Open latest comment transcript")
+  map("D", function()
+    with_reply("Inspect reported files", function(item, reply)
+      local function inspect(file)
+        M.open()
+        local row = state.file_rows[file]
+        if row then
+          vim.api.nvim_win_set_cursor(state.win, { row, 0 })
+          vim.cmd("normal! zt")
+        else
+          ui.notify("No tracked checkout changes for " .. file)
+        end
+      end
+      local files = reply.files or {}
+      if #files < 2 then return inspect(files[1] or item.file) end
+      vim.ui.select(files, { prompt = "Reported files · view in checkout diff" }, function(file)
+        if file then inspect(file) end
+      end)
+    end, function() M.open() end)
+  end, "Checkout diff at reported file")
   map("go", function()
     local loc = location()
     if not loc or not loc.line then return end
@@ -247,8 +376,42 @@ local function attach_maps()
     vim.cmd("tabnew " .. vim.fn.fnameescape(root .. "/" .. file))
     vim.api.nvim_win_set_cursor(0, { line, 0 })
   end, "Open source")
+  map("C", function()
+    state.compact = not state.compact
+    draw_cards()
+  end, "Toggle compact cards")
+  map("F", function()
+    if #state.files == 0 then return ui.notify("No changed files") end
+    local contexts = state.contexts
+    local counts = {}
+    for _, entry in pairs(state.positions) do
+      local header = state.file_rows[entry.file]
+      if header and entry.item.status == "open" then counts[header] = (counts[header] or 0) + 1 end
+    end
+    vim.ui.select(state.files, { prompt = "Changed files", format_item = function(row)
+      local file = contexts[row]
+      return ("%s  +%d -%d · %d open"):format(file.file, file.added, file.removed, counts[row] or 0)
+    end }, function(row)
+      if not row or not M.is_open() then return end
+      local target = state.file_rows[contexts[row].file]
+      if target then vim.api.nvim_win_set_cursor(state.win, { target, 0 }) end
+    end)
+  end, "Choose changed file")
   map("]f", function() jump(state.files, 1) end, "Next file")
   map("[f", function() jump(state.files, -1) end, "Previous file")
+  local function open_comment(direction)
+    local rows = state.open_rows
+    if #rows == 0 then return ui.notify("No open comments") end
+    local current = vim.api.nvim_win_get_cursor(state.win)[1]
+    if direction > 0 and current >= rows[#rows] or direction < 0 and current <= rows[1] then
+      vim.api.nvim_win_set_cursor(state.win, { direction > 0 and rows[1] or rows[#rows], 0 })
+    else
+      jump(rows, direction)
+    end
+    vim.cmd("normal! zt")
+  end
+  map("]o", function() open_comment(1) end, "Next open comment")
+  map("[o", function() open_comment(-1) end, "Previous open comment")
   map("]c", function() jump(state.hunks, 1) end, "Next hunk")
   map("[c", function() jump(state.hunks, -1) end, "Previous hunk")
   map("R", M.refresh, "Refresh diff")
@@ -260,7 +423,9 @@ function M.show_help()
   if M.is_open() then state.help() end
 end
 
-function M.show_handoff()
+function M.show_handoff(options)
+  -- Winbar clicks supply a numeric minwid.
+  if type(options) ~= "table" then options = nil end
   if not M.is_open() then return end
   if state.handoff_win and vim.api.nvim_win_is_valid(state.handoff_win) then
     vim.api.nvim_set_current_win(state.handoff_win)
@@ -274,7 +439,7 @@ function M.show_handoff()
   end)
   sync_runs(false)
   state.handoff_win, state.update_handoff = require("locoreview.handoff").open(
-    state.win, entries, state.review_file, state.ctx, state.registry_runs or {}, function() sync_runs(false) end)
+    state.win, entries, state.review_file, state.ctx, state.registry_runs or {}, function() sync_runs(false) end, options)
 end
 
 function M.show_runs()
@@ -283,6 +448,54 @@ function M.show_runs()
     return vim.api.nvim_set_current_win(state.runs_win)
   end
   state.runs_win = require("locoreview.run_view").open(state.win, state.ctx)
+end
+
+function M.retry(run, close)
+  if not M.refresh() or run.review_file ~= state.review_file then return end
+  local selected = {}
+  for _, c in ipairs(run.comments) do
+    local entry = state.positions[c.id]
+    if entry and (not c.thread or c.thread == entry.item.thread) and entry.item.status == "open" then
+      selected[c.id] = true
+    end
+  end
+  if not next(selected) then return ui.notify("No open comments remain for this run") end
+  close()
+  M.show_handoff({ selected = selected, instructions = run.instructions, title = "Retry #" .. run.id })
+end
+
+function M.jump_to_run(run, close, target)
+  local ctx = state.ctx
+  local function matches(c)
+    local entry = state.positions[c.id]
+    return entry and (not c.thread or entry.item.thread == c.thread) and entry
+  end
+  if not M.refresh() or ctx.review_file ~= state.review_file then return end
+  local candidates = {}
+  for _, c in ipairs(run.comments) do
+    local entry = matches(c)
+    if entry and (not target or target == c.id) then table.insert(candidates, entry.item) end
+  end
+  choose(candidates, ("Comments for %s #%d"):format(run.agent, run.id), function(item)
+    if not M.is_open() or state.review_file ~= ctx.review_file then return end
+    local entry = matches(item)
+    if not entry then return ui.notify("Comment no longer available") end
+    close()
+    vim.api.nvim_set_current_win(state.win)
+    -- Virtual cards share a cursor row. Put the chosen one nearest the code.
+    local cards = state.cards[entry.row]
+    if cards and #cards > 1 then
+      for i, card_item in ipairs(cards) do
+        if card_item.id == item.id then
+          table.insert(cards, 1, table.remove(cards, i))
+          draw_cards()
+          break
+        end
+      end
+    end
+    vim.api.nvim_win_set_cursor(state.win, { entry.row, 0 })
+    vim.cmd("normal! zt")
+  end)
 end
 
 function M.refresh(items)
@@ -307,7 +520,10 @@ function M.refresh(items)
   end
   local lines, highlights, rows_by_side = {}, {}, {}
   local ctx = runs.context(root, path, state.base)
+  local saved = progress.capture(state)
   if state.ctx and not vim.deep_equal(state.ctx, ctx) then
+    if saved then progress.write(state.ctx, "cursor", saved) end
+    saved = nil
     for _, key in ipairs({ "handoff_win", "runs_win" }) do
       if state[key] and vim.api.nvim_win_is_valid(state[key]) then vim.api.nvim_win_close(state[key], true) end
     end
@@ -318,18 +534,22 @@ function M.refresh(items)
   state.review_file = path
   state.ctx = ctx
   state.active, state.frame = {}, 1
+  state.file_rows, state.contexts, state.open_rows, state.open_count = {}, {}, {}, 0
+  local context, numbers, digits = nil, {}, 1
   local function append(text, hl, loc)
     table.insert(lines, text)
     if hl then table.insert(highlights, { #lines - 1, hl }) end
-    state.rows[#lines] = loc
+    state.rows[#lines], state.contexts[#lines] = loc, context
   end
   local function index(file, side, line)
     local key = side .. ":" .. file
     rows_by_side[key] = rows_by_side[key] or {}
     rows_by_side[key][line] = #lines
   end
-  for _, file in ipairs(files) do
+  for i, file in ipairs(files) do
+    context = { file = file.file, index = i, added = file.stats.added, removed = file.stats.removed }
     local old_text, new_text = {}, {}
+    state.file_rows[file.file], state.file_rows[file.old_file or file.file] = #lines + 1, #lines + 1
     table.insert(state.files, #lines + 1)
     append(string.format("%s  +%d -%d", file.file, file.stats.added, file.stats.removed), "Title")
     if #file.hunks == 0 then append("  " .. file.status .. " (no text hunks)", "Comment") end
@@ -343,6 +563,8 @@ function M.refresh(items)
           line = old and line.old_line or line.new_line,
           side = old and "old" or "new", comments = {}, content = old and old_text or new_text,
         })
+        numbers[#lines] = { line.old_line or "", line.new_line or "" }
+        digits = math.max(digits, #tostring(line.old_line or ""), #tostring(line.new_line or ""))
         if line.old_line then
           old_text[line.old_line] = line.text:sub(2)
           index(file.old_file, "old", line.old_line)
@@ -356,7 +578,8 @@ function M.refresh(items)
     append("")
   end
   if #lines == 0 then
-    lines = { state.base and "  no changes against " .. state.base or "  no uncommitted changes" }
+    context = {}
+    append(state.base and "  no changes against " .. state.base or "  no uncommitted changes")
   end
   local resolve = anchor.resolver(state.base, false)
   local read_legacy
@@ -375,6 +598,7 @@ function M.refresh(items)
         end
       end
     end
+    local placement
     if last_row then
       state.cards[last_row] = state.cards[last_row] or {}
       table.insert(state.cards[last_row], item)
@@ -387,33 +611,52 @@ function M.refresh(items)
         if not contents or not contents[first] then first = nil end
       end
       local excerpt = item.anchor and item.anchor.selected[1] or (first and contents[first]) or item.issue:match("[^\n]*")
-      local label = first and "Outside this diff" or "Needs reattachment"
+      placement = first and "Outside this diff" or "Needs reattachment"
+      context = { file = file, placement = placement }
       local line = first or item.line
-      append(string.format("%s · %s · %s:%d · %s", label, item.id, file, line, excerpt),
+      append(string.format("%s · %s · %s:%d · %s", placement, item.id, file, line, excerpt),
         "Comment", { file = file, side = side, line = line, comments = { item }, unplaced = not first,
           content = first and contents or nil,
           snapshot = first and (side == "old" or state.base) and contents or nil })
     end
-    state.positions[item.id] = { file = file, line = first, row = last_row or #lines, order = order, item = item }
+    state.positions[item.id] = { file = file, line = first, row = last_row or #lines, order = order, item = item,
+      placement = placement }
     if not first or not item.anchor then table.insert(state.reattachable, item) end
   end
-  local cursor = vim.api.nvim_win_get_cursor(state.win)
+  local seen = {}
+  for _, entry in pairs(state.positions) do
+    if entry.item.status == "open" then
+      state.open_count = state.open_count + 1
+      if not seen[entry.row] then table.insert(state.open_rows, entry.row) end
+      seen[entry.row] = true
+    end
+  end
+  table.sort(state.open_rows)
+  local target, column = progress.restore(state, saved or progress.read(ctx, "cursor"), lines)
   vim.bo[state.buf].modifiable = true
   vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
   vim.bo[state.buf].modifiable = false
   vim.api.nvim_buf_clear_namespace(state.buf, ns, 0, -1)
+  local columns = "%" .. digits .. "s %" .. digits .. "s │ "
+  for row, pair in pairs(numbers) do
+    vim.api.nvim_buf_set_extmark(state.buf, ns, row - 1, 0, {
+      virt_text = { { columns:format(pair[1], pair[2]), "LineNr" } }, virt_text_pos = "inline",
+    })
+  end
   for _, entry in ipairs(highlights) do
     vim.api.nvim_buf_set_extmark(state.buf, ns, entry[1], 0, { line_hl_group = entry[2] })
   end
+  vim.api.nvim_win_set_cursor(state.win, { target, column or 0 })
   if state.ctx then sync_runs(true) else draw_cards() end
-  vim.api.nvim_win_set_cursor(state.win, { math.min(cursor[1], #lines), 0 })
+  return true
 end
 
 function M.open(base)
-  state.base = base or nil
   if M.is_open() then
+    state.base = base or nil
     vim.api.nvim_set_current_win(state.win)
   else
+    state = { base = base or nil }
     vim.cmd("tabnew")
     state.win = vim.api.nvim_get_current_win()
     state.buf = vim.api.nvim_get_current_buf()
@@ -422,14 +665,13 @@ function M.open(base)
     vim.bo[state.buf].bufhidden = "wipe"
     vim.bo[state.buf].swapfile = false
     vim.wo[state.win].wrap = false
+    vim.wo[state.win].number, vim.wo[state.win].relativenumber = false, false
     local group = vim.api.nvim_create_augroup("locoreview_run_status", { clear = true })
     vim.api.nvim_create_autocmd("WinResized", { group = group, callback = draw_cards })
     vim.api.nvim_create_autocmd({ "WinScrolled", "TabEnter" }, { group = group, callback = update_animation })
     vim.api.nvim_create_autocmd("TabLeave", { group = group, callback = stop_animation })
     local poll = vim.fn.timer_start(1000, function()
-      if M.is_open() and vim.api.nvim_win_get_tabpage(state.win) == vim.api.nvim_get_current_tabpage() then
-        sync_runs(false)
-      end
+      sync_runs(false)
     end, { ["repeat"] = -1 })
     vim.api.nvim_create_autocmd("BufWipeout", { group = group, buffer = state.buf, once = true, callback = function()
       vim.fn.timer_stop(poll)
@@ -437,7 +679,26 @@ function M.open(base)
       vim.api.nvim_del_augroup_by_id(group)
     end })
     attach_maps()
-    vim.wo[state.win].winbar = winbar(0)
+    vim.api.nvim_create_autocmd("CursorMoved", { group = group, buffer = state.buf, callback = function()
+      update_bar()
+      local row = vim.api.nvim_win_get_cursor(state.win)[1]
+      if state.compact and row ~= state.expanded then
+        local previous = state.expanded
+        state.expanded = row
+        for _, changed in ipairs({ previous, row }) do
+          if state.cards[changed] then
+            if state.row_frames[changed] then state.row_frames[changed] = {} end
+            draw_row(changed)
+          end
+        end
+      end
+    end })
+    vim.api.nvim_create_autocmd({ "BufWinLeave", "VimLeavePre" }, { group = group, callback = function(event)
+      if M.is_open() and (event.event == "VimLeavePre" or event.buf == state.buf) then
+        local saved = progress.capture(state)
+        if saved then progress.write(state.ctx, "cursor", saved) end
+      end
+    end })
   end
   M.refresh()
 end

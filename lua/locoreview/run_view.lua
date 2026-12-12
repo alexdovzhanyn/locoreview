@@ -1,8 +1,10 @@
 local M = {}
+local replies = require("locoreview.replies")
 local api, uv = vim.api, vim.uv
 local fs = require("locoreview.fs")
 local runs = require("locoreview.runs")
 local transcript = require("locoreview.transcript")
+local ui = require("locoreview.ui")
 local ns = api.nvim_create_namespace("locoreview.transcript")
 
 local function duration(run)
@@ -16,6 +18,12 @@ local function clean(text)
 end
 
 local function preview(dir, run)
+  if run.results then
+    for _, comment in ipairs(run.comments) do
+      local result = run.results[comment.id]
+      if result and result.summary then return comment.id .. " · " .. result.summary:match("[^\r\n]*") end
+    end
+  end
   local log
   if uv.fs_stat(dir .. "/transcript.log") then
     log = transcript.read(dir .. "/transcript.log", nil, 4096)
@@ -23,7 +31,7 @@ local function preview(dir, run)
     local data, _, start = transcript.read(dir .. "/output.log", nil, 64 * 1024)
     -- The first bytes of a tail read can belong to a much larger JSON event.
     if start > 0 then data = data:match("^[^\n]*\n(.*)") or "" end
-    log = transcript.feed(transcript.new(), data, run.status ~= "running")
+    log = transcript.feed(transcript.new(), data, not runs.is_active(run))
   end
   return clean(log):match("([^\n]+)\n*$") or run.detail or ""
 end
@@ -42,24 +50,39 @@ local function diff_highlight(line, hunk)
   return nil, false
 end
 
-function M.open(owner, ctx)
+local function retryable(run)
+  return run and (run.status == "failed" or run.status == "stopped" or run.status == "interrupted")
+end
+
+function M.open(owner, ctx, selected_id, transcript_open)
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   local win, detail, offset, row_ids, registry_text
-  local decoder, raw, hunk
+  local decoder, raw, hunk, report_rows
   local has_active = false
   local records, previews = {}, {}
+  local by_id = {}
+  local function selected_run()
+    if detail then return detail end
+    if win and row_ids then return by_id[row_ids[api.nvim_win_get_cursor(win)[1]]] end
+  end
   local function layout()
     local width = api.nvim_win_get_width(owner)
     local height = api.nvim_win_get_height(owner) - vim.fn.getwininfo(owner)[1].winbar
     local w, h = math.max(1, math.min(100, width - 4)), math.max(1, math.min(26, height - 4))
-    local title = " Agent runs "
+    local run = selected_run()
+    local action = ""
+    if run and run.status == "running" and run.can_stop then action = "s stop · "
+    elseif retryable(run) and run.review_file == ctx.review_file then action = "R retry · " end
+    local title, footer = " Agent runs ", " " .. action .. "c comments · Enter open · q close "
     if detail then
       title = (" %s #%d · %s · %s "):format(detail.agent, detail.id, detail.status, detail.detail or duration(detail))
+      local toggle = runs.is_active(detail) and "" or (report_rows and "t transcript · " or "t report · ")
+      footer = " " .. action .. toggle .. "r " .. (raw and "formatted" or "raw") .. " · c comments · D checkout diff · q back "
     end
     return { relative = "win", win = owner, width = w, height = h, style = "minimal", border = "rounded",
       row = math.max(0, math.floor((height - h) / 2) - 1), col = math.max(0, math.floor((width - w) / 2) - 1),
-      title = title, title_pos = "center", footer = detail and (" r " .. (raw and "formatted" or "raw") .. " · D checkout diff · q back ") or " Enter open · q close ", footer_pos = "right" }
+      title = title, title_pos = "center", footer = footer, footer_pos = "left" }
   end
   win = api.nvim_open_win(buf, true, layout())
   vim.wo[win].cursorline = true
@@ -72,7 +95,9 @@ function M.open(owner, ctx)
     local registry = fs.read(ctx.registry) or ""
     if registry ~= registry_text then
       records, previews = runs.history(ctx), {}
-      has_active = records[1] and records[1].status == "running"
+      by_id = {}
+      for _, run in ipairs(records) do by_id[run.id] = run end
+      has_active = runs.is_active(records[1])
       registry_text = registry
     elseif not has_active and not selected then
       return
@@ -88,7 +113,7 @@ function M.open(owner, ctx)
         run.id, run.agent, run.status, duration(run), table.concat(ids, ", ")))
       row_ids[#lines] = run.id
       if run.id == selected then target = #lines end
-      if not previews[run.id] or run.status == "running" then
+      if not previews[run.id] or runs.is_active(run) then
         previews[run.id] = preview(runs.directory(ctx, run.id), run)
       end
       if previews[run.id] ~= "" then
@@ -100,13 +125,46 @@ function M.open(owner, ctx)
     if #lines == 0 then lines = { "No agent runs in this checkout yet." } end
     set_lines(0, lines)
     api.nvim_win_set_cursor(win, { target, 0 })
+    api.nvim_win_set_config(win, layout())
+  end
+  local function show_report()
+    local dir = runs.directory(ctx, detail.id)
+    local lines = { "Agent report · " .. duration(detail), "" }
+    report_rows, raw = {}, false
+    local results = detail.results or {}
+    if not next(results) then
+      local message = fs.read(dir .. "/final.txt")
+      if not message then
+        table.insert(lines, "Last output")
+        message = transcript.read(dir .. "/transcript.log", nil, 4096)
+        if message == "" then message = preview(dir, detail) end
+      end
+      vim.list_extend(lines, vim.split(clean(message), "\n", { plain = true }))
+      vim.list_extend(lines, { "", "Checks unknown", "" })
+    end
+    for _, comment in ipairs(detail.comments) do
+      local result = results[comment.id]
+      local label = replies.label(result)
+      if result and result.ambiguous then label = "Duplicate ID · " .. label end
+      local first = #lines + 1
+      table.insert(lines, comment.id .. " · " .. label)
+      vim.list_extend(lines, replies.details(result))
+      for row = first, #lines do report_rows[row] = comment.id end
+      table.insert(lines, "")
+    end
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    vim.wo[win].wrap = true
+    set_lines(0, lines)
+    api.nvim_win_set_cursor(win, { 1, 0 })
+    api.nvim_win_set_config(win, layout())
   end
   local function render_detail()
+    if report_rows then return end
     local dir = runs.directory(ctx, detail.id)
     detail = runs.record(dir) or detail
     local data, at_end = transcript.read(dir .. "/output.log", offset, 256 * 1024)
     offset = offset + #data
-    local output = raw and data or transcript.feed(decoder, data, at_end and detail.status ~= "running")
+    local output = raw and data or transcript.feed(decoder, data, at_end and not runs.is_active(detail))
     if output ~= "" then
       local last = api.nvim_buf_line_count(buf)
       local follow = api.nvim_win_get_cursor(win)[1] == last
@@ -133,7 +191,7 @@ function M.open(owner, ctx)
   local function back()
     if not detail then return close() end
     local selected = detail.id
-    detail = nil
+    detail, report_rows = nil, nil
     api.nvim_buf_clear_namespace(buf, ns, 0, -1)
     vim.wo[win].wrap = false
     api.nvim_win_set_config(win, layout())
@@ -142,6 +200,7 @@ function M.open(owner, ctx)
   local opts = { buffer = buf, silent = true, nowait = true }
   for _, key in ipairs({ "q", "<Esc>" }) do vim.keymap.set("n", key, back, opts) end
   local function open_output()
+    report_rows = nil
     offset, decoder, hunk = 0, transcript.new(), false
     local dir = runs.directory(ctx, detail.id)
     api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -158,7 +217,45 @@ function M.open(owner, ctx)
     local id = row_ids[api.nvim_win_get_cursor(win)[1]]
     if not id then return end
     detail = runs.record(runs.directory(ctx, id))
-    if detail then raw = false; open_output() end
+    if detail then
+      raw = false
+      if runs.is_active(detail) then open_output() else show_report() end
+    end
+  end, opts)
+  vim.keymap.set("n", "c", function()
+    local id = detail and detail.id or row_ids[api.nvim_win_get_cursor(win)[1]]
+    if not id then return end
+    local run = runs.record(runs.directory(ctx, id))
+    if not run or run.review_file ~= ctx.review_file then
+      return ui.notify("Run unavailable in this review file")
+    end
+    local target = report_rows and report_rows[api.nvim_win_get_cursor(win)[1]]
+    require("locoreview.pr_view").jump_to_run(run, close, target)
+  end, opts)
+  vim.keymap.set("n", "R", function()
+    local run = selected_run()
+    if not retryable(run) then return ui.notify("Retry a failed, stopped or interrupted run") end
+    if run.review_file ~= ctx.review_file then return ui.notify("Run unavailable in this review file") end
+    require("locoreview.pr_view").retry(run, close)
+  end, opts)
+  vim.keymap.set("n", "s", function()
+    local id = detail and detail.id or row_ids[api.nvim_win_get_cursor(win)[1]]
+    if not id then return end
+    local run, err = runs.record(runs.directory(ctx, id))
+    if not run then return ui.notify(err, vim.log.levels.WARN) end
+    if run.status ~= "running" then return ui.notify(("Run #%d is %s"):format(id, run.status)) end
+    if not run.can_stop then return ui.notify("This run was launched before Stop was available") end
+    ui.prompt_confirm(("Stop %s #%d?"):format(run.agent, id), function(confirmed)
+      if not confirmed then return end
+      local ok, why = runs.stop(ctx, id)
+      if not ok then ui.notify(why, vim.log.levels.WARN) end
+      if not api.nvim_win_is_valid(win) then return end
+      if detail then render_detail() else render_list(id) end
+    end)
+  end, opts)
+  vim.keymap.set("n", "t", function()
+    if not detail or runs.is_active(detail) then return end
+    if report_rows then open_output() else show_report() end
   end, opts)
   vim.keymap.set("n", "r", function()
     if detail then raw = not raw; open_output() end
@@ -168,12 +265,19 @@ function M.open(owner, ctx)
     close()
     require("locoreview.pr_view").open()
   end, opts)
-  render_list()
+  render_list(selected_id)
+  if transcript_open then
+    detail = runs.record(runs.directory(ctx, selected_id))
+    if detail then open_output() end
+  end
   local timer = vim.fn.timer_start(750, function()
     if not api.nvim_win_is_valid(win) or api.nvim_win_get_tabpage(win) ~= api.nvim_get_current_tabpage() then return end
     if detail then render_detail() else render_list() end
   end, { ["repeat"] = -1 })
   local group = api.nvim_create_augroup("locoreview_runs_" .. win, {})
+  api.nvim_create_autocmd("CursorMoved", { group = group, buffer = buf, callback = function()
+    if not detail and api.nvim_win_is_valid(win) then api.nvim_win_set_config(win, layout()) end
+  end })
   api.nvim_create_autocmd({ "WinResized", "VimResized" }, { group = group, callback = function()
     if api.nvim_win_is_valid(win) and api.nvim_win_is_valid(owner) then api.nvim_win_set_config(win, layout()) end
   end })

@@ -1,5 +1,6 @@
 -- A focused, read-only comment browser. Actions always use the selected ID.
 local M = {}
+local replies = require("locoreview.replies")
 local fs = require("locoreview.fs")
 local store = require("locoreview.store")
 local ui = require("locoreview.ui")
@@ -22,7 +23,10 @@ function M.open(path, location)
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
   vim.wo[win].cursorline = true
-  local all = location ~= nil
+  local progress = require("locoreview.progress")
+  local ctx
+  if not location then ctx = require("locoreview.runs").context(fs.repo_root(), path) end
+  local all = location ~= nil or (progress.read(ctx, "filter") or {}).all == true
   local items
   local rows, starts, visible = {}, {}, {}
 
@@ -73,6 +77,13 @@ function M.open(path, location)
         if item.requested_change ~= "" then
           vim.list_extend(lines, { "", "Requested change:" })
           vim.list_extend(lines, vim.split(item.requested_change, "\n", { plain = true }))
+        end
+        for index = #(item.replies or {}), 1, -1 do
+          local reply = item.replies[index]
+          vim.list_extend(lines, { "", reply.date })
+          for _, line in ipairs(replies.lines(reply)) do
+            vim.list_extend(lines, vim.split(line, "\n", { plain = true }))
+          end
         end
         table.insert(lines, "")
         for row = first, #lines do rows[row] = item end
@@ -152,7 +163,11 @@ function M.open(path, location)
   end
   map("]c", function() jump(1) end, "Next comment")
   map("[c", function() jump(-1) end, "Previous comment")
-  map("a", function() all = not all; render() end, "Toggle open/all comments")
+  map("a", function()
+    all = not all
+    progress.write(ctx, "filter", { all = all })
+    render()
+  end, "Toggle open/all comments")
   map("R", refresh, "Refresh review")
   map("O", function()
     if not fs.ensure_file(path, "# Review Comments\n\n") then

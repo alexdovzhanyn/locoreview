@@ -49,10 +49,11 @@ function M.attach(owner, title, builtins)
       end
       local parent_height = api.nvim_win_get_height(owner) - vim.fn.getwininfo(owner)[1].winbar
       local height = math.max(1, math.min(screen_rows, parent_height - 2))
+      local heading = type(title) == "function" and title() or title
       local cfg = {
         relative = "win", win = owner, anchor = "SW", row = parent_height,
         col = math.floor((available - width) / 2), width = width, height = height,
-        style = "minimal", border = "rounded", title = " " .. title .. " ", title_pos = "center",
+        style = "minimal", border = "rounded", title = " " .. heading .. " ", title_pos = "center",
         footer = screen_rows > height and " j/k scroll · ? close " or " ? / Esc close ", footer_pos = "right",
         zindex = (api.nvim_win_get_config(owner).zindex or 50) + 1,
       }

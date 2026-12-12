@@ -102,6 +102,8 @@ function M.new_item(fields)
     issue = fields.issue,
     requested_change = fields.requested_change or "",
     author = fields.author,
+    thread = fields.thread,
+    replies = fields.replies,
     assigned_to = fields.assigned_to ~= "" and fields.assigned_to or nil,
     created_at = created_at,
     updated_at = updated_at,

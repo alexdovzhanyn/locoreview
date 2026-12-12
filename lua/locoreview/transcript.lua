@@ -95,7 +95,9 @@ local function codex(lines, state, item, phase)
       for _, block in ipairs(object(object(item.result).content)) do append(lines, object(block).text) end
     end
   elseif phase == "item.completed" then
-    if kind == "agent_message" then append(lines, item.text)
+    if kind == "agent_message" then
+      state.last_message = text(item.text)
+      append(lines, item.text)
     elseif kind == "error" then append(lines, "Error · " .. (message(item) or "tool failed"))
     elseif kind == "web_search" then append(lines, "Search  " .. (text(item.query) or ""))
     elseif kind == "todo_list" then
@@ -194,6 +196,7 @@ local function render(state, event)
     end
   elseif kind == "result" then
     if event.result ~= state.last_message then append(lines, event.result) end
+    state.last_message = text(event.result) or state.last_message
     for _, err in ipairs(object(event.errors)) do append(lines, message(err)) end
     if event.is_error and #lines == 0 then append(lines, event.subtype or "Agent failed") end
   elseif kind == "system" then
@@ -212,7 +215,10 @@ local function format_line(state, line, ending)
     local ok, event = pcall(vim.json.decode, line)
     if ok and type(event) == "table" then
       local rendered, result = pcall(render, state, event)
-      if rendered and result then return result end
+      if rendered and result then
+        state.protocol = true
+        return result
+      end
     end
   end
   return line .. ending
@@ -246,6 +252,11 @@ function M.feed(state, data, eof)
     else
       state.pending = rest
     end
+  end
+  -- A stream can end before the provider sends its assembled message.
+  if eof and state.deltas then
+    state.last_message = table.concat(state.deltas)
+    state.deltas = nil
   end
   return table.concat(out)
 end

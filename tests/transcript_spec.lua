@@ -39,6 +39,16 @@ describe("agent transcripts", function()
     }))
   end)
 
+  it("keeps the final streamed message when there is no closing provider event", function()
+    local state = transcript.new()
+    for i, text in ipairs({ "First ", "second" }) do
+      local event = { type = "assistant", timestamp_ms = i, message = { content = text } }
+      transcript.feed(state, vim.json.encode(event) .. "\n", false)
+    end
+    assert.are.equal("", transcript.feed(state, "", true))
+    assert.are.equal("First second", state.last_message)
+  end)
+
   it("formats Cursor reads, edit diffs and shell results, and skips duplicate final text", function()
     local function tool(stage, name, payload)
       return { type = "tool_call", subtype = stage, call_id = name, tool_call = { [name] = payload } }

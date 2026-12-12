@@ -12,7 +12,7 @@ local function append_block(lines, key, text)
     for line in (value .. "\n"):gmatch("([^\n]*)\n") do
       -- Escape structural markers so multiline Markdown cannot split an item.
       if line:match("^\\") or line:match("^%-%-%-%s*$")
-        or line:match("^###?%s+RV%-%d+%s*$") or line:match("^requested_change:%s*$") then
+        or line:match("^###?%s+RV%-%d+%s*$") or line:match("^requested_change:%s*$") or line:match("^agent_reply: ") then
         line = "\\" .. line
       end
       table.insert(lines, line)
@@ -52,6 +52,7 @@ function M.format(items)
     table.insert(lines, "severity: " .. tostring(item.severity or ""))
     table.insert(lines, "status: " .. tostring(item.status or ""))
     table.insert(lines, "author: " .. (item.author or ""))
+    if item.thread then table.insert(lines, "thread: " .. item.thread) end
     if item.assigned_to then table.insert(lines, "assigned_to: " .. item.assigned_to) end
     table.insert(lines, "created_at: " .. tostring(item.created_at or ""))
     table.insert(lines, "updated_at: " .. tostring(item.updated_at or ""))
@@ -60,6 +61,9 @@ function M.format(items)
     table.insert(lines, "")
     append_block(lines, "requested_change", item.requested_change or "")
     table.insert(lines, "")
+    for _, reply in ipairs(item.replies or {}) do
+      table.insert(lines, "agent_reply: " .. vim.json.encode(reply))
+    end
     table.insert(lines, "---")
     table.insert(lines, "")
   end

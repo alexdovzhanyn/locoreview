@@ -31,7 +31,7 @@ local function unescape_line(line)
   if line:sub(1, 1) ~= "\\" then return line end
   local rest = line:sub(2)
   if rest:match("^\\") or rest:match("^%-%-%-%s*$")
-    or rest:match("^###?%s+RV%-%d+%s*$") or rest:match("^requested_change:%s*$") then
+    or rest:match("^###?%s+RV%-%d+%s*$") or rest:match("^requested_change:%s*$") or rest:match("^agent_reply: ") then
     return rest
   end
   return line
@@ -77,6 +77,7 @@ local function parse_item(lines, start_i, commit)
     i = i + 1
   end
 
+  item.replies = nil
   local issue_lines = {}
   while i <= #lines and not lines[i]:match("^requested_change:%s*$") do
     if lines[i]:match(header_pattern) or lines[i]:match(SEPARATOR_PATTERN) then
@@ -100,7 +101,14 @@ local function parse_item(lines, start_i, commit)
       if lines[i]:match(header_pattern) then
         break
       end
-      table.insert(requested_change_lines, unescape_line(lines[i]))
+      local json = lines[i]:match("^agent_reply: (.*)")
+      local reply = json and require("locoreview.replies").decode(json)
+      if reply then
+        item.replies = item.replies or {}
+        table.insert(item.replies, reply)
+      else
+        table.insert(requested_change_lines, unescape_line(lines[i]))
+      end
       i = i + 1
     end
     item.requested_change = trim_blank_edges(table.concat(requested_change_lines, "\n"))

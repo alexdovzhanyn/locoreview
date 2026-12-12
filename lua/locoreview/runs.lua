@@ -1,4 +1,5 @@
 local M = {}
+local replies = require("locoreview.replies")
 local uv = vim.uv
 local fs = require("locoreview.fs")
 local store = require("locoreview.store")
@@ -46,6 +47,10 @@ function M.record(dir)
   return read_json(dir .. "/run.json")
 end
 
+function M.is_active(run)
+  return run and (run.status == "running" or run.status == "stopping")
+end
+
 local function remove_run(registry, id)
   for index, run in ipairs(registry.runs) do
     if run.id == id then table.remove(registry.runs, index); return true end
@@ -69,6 +74,22 @@ function M.has_interrupted_run(active)
   return false
 end
 
+-- Both worker exits and interrupted runs are attempts. Persist them in the
+-- same order under the registry lock, before removing the active entry.
+local function save_attempt(ctx, run, status, detail, attempts)
+  run.status, run.ended, run.detail = status, os.time(), detail
+  if run.uid then
+    run.results = run.results or {}
+    local ok, err = fs.with_lock(run.review_file, function()
+      local items = assert(store.load(run.review_file))
+      if replies.attach(items, run) then return store.save(run.review_file, items) end
+      return true
+    end, attempts)
+    if not ok then run.detail = detail .. " · Could not save replies: " .. tostring(err) end
+  end
+  save_json(M.directory(ctx, run.id) .. "/run.json", run)
+end
+
 -- Recheck under the same lock used by worker exits. A machine restart can
 -- otherwise leave a run looking active indefinitely.
 local function recover(ctx, registry)
@@ -78,9 +99,8 @@ local function recover(ctx, registry)
     if interrupted(entry) then
       local dir = M.directory(ctx, entry.id)
       local record = M.record(dir) or entry
-      if record.status == "running" or record.status == "starting" then
-        record.status, record.ended, record.detail = "interrupted", os.time(), "Worker exited without a result"
-        save_json(dir .. "/run.json", record)
+      if M.is_active(record) or record.status == "starting" then
+        save_attempt(ctx, record, "interrupted", "Worker exited without a result")
       end
       table.remove(registry.runs, i)
       changed = true
@@ -96,11 +116,37 @@ function M.reconcile(ctx)
   end)
 end
 
+-- Send the request to the worker that owns this run. An editor may reopen the
+-- history long after a PID stored in it has been reused.
+function M.stop(ctx, id)
+  return fs.with_lock(ctx.registry, function()
+    local registry = assert(M.registry(ctx))
+    local dir = M.directory(ctx, id)
+    local run = assert(M.record(dir))
+    if not M.is_active(run) then return nil, ("Run #%d is %s"):format(id, run.status) end
+    if not run.can_stop then return nil, "This run was launched before Stop was available" end
+    if exited(run.worker_pid) then return nil, "The worker for this run has exited" end
+    for _, entry in ipairs(registry.runs) do
+      if entry.id == id then
+        if run.status ~= "stopping" then
+          run.status = "stopping"
+          save_json(dir .. "/run.json", run)
+        end
+        if entry.status ~= "stopping" then
+          entry.status = "stopping"
+          save_json(ctx.registry, registry)
+        end
+        return true
+      end
+    end
+    return nil, ("Run #%d is no longer active"):format(id)
+  end)
+end
+
 -- The worker records the result even if the editor that launched it has exited.
 function M.finish(ctx, run, status, detail)
-  run.status, run.ended, run.detail = status, os.time(), detail
-  save_json(M.directory(ctx, run.id) .. "/run.json", run)
   return fs.with_lock(ctx.registry, function()
+    save_attempt(ctx, run, status, detail, 500)
     local registry = assert(M.registry(ctx))
     if remove_run(registry, run.id) then save_json(ctx.registry, registry) end
     return true
@@ -127,7 +173,7 @@ function M.history(ctx)
     end
   end
   table.sort(records, function(a, b)
-    if (a.status == "running") ~= (b.status == "running") then return a.status == "running" end
+    if M.is_active(a) ~= M.is_active(b) then return M.is_active(a) end
     return a.id > b.id
   end)
   return records
@@ -143,14 +189,25 @@ function M.by_comment(active, path)
   return by_id
 end
 
-function M.handoff(ids, path, ctx, active, run)
+function M.handoff(ids, path, ctx, active, run, options)
   local task = string.format("Please review %s in `%s`. ", table.concat(ids, ", "), path)
     .. "Read each comment and its suggested change, then check the current code. "
     .. "If a line has moved, use the saved code excerpt when available to locate it.\n\n"
     .. "Address each outstanding concern and run the relevant checks. "
     .. "Report the outcome by ID, including anything already fixed or needing my input. "
     .. "Leave the review statuses as they are."
-  if not ctx then return task end
+  for _, id in ipairs(ids) do
+    local reply = options and options.previous and options.previous[id]
+    if reply then
+      local lines = replies.lines(reply)
+      task = task .. "\n\nPrevious attempt for " .. id .. ":\n" .. table.concat(lines, "\n")
+    end
+  end
+  if options and options.instructions then
+    task = task .. "\n\nReviewer follow-up: " .. options.instructions
+  end
+  local contract = replies.prompt
+  if not ctx then return task .. "\n\n" .. contract end
   local comparison = ctx.base and ("committed changes in " .. ctx.base .. "...HEAD")
     or "staged and unstaged changes against HEAD (git diff HEAD)"
   local lines = {
@@ -165,6 +222,7 @@ function M.handoff(ids, path, ctx, active, run)
     table.insert(lines, ("Active: %s #%d is addressing %s in %s."):format(
       other.agent, other.id, table.concat(comments, ", "), other.review_file))
   end
+  table.insert(lines, contract)
   return table.concat(lines, "\n\n") .. "\n"
 end
 
@@ -201,14 +259,14 @@ local function start_worker(ctx, dir, command)
       uv.fs_unlink(ready)
       local result = vim.json.decode(reply)
       if not result.pid then error(result.error, 0) end
-      return result.pid, result.agent_pid
+      return result.pid, result.agent_pid, result.can_stop
     end
     uv.sleep(5)
   until uv.hrtime() > deadline
   error("Background worker did not acknowledge startup")
 end
 
-function M.launch(ctx, agent, ids, confirmed)
+function M.launch(ctx, agent, ids, confirmed, options)
   if not ctx then return nil, "Open a Git checkout to launch an agent" end
   if #ids == 0 then return nil, "Select at least one comment to run" end
   if not fs.mkdir(ctx.dir, 448) then return nil, "Could not create " .. ctx.dir end
@@ -224,10 +282,16 @@ function M.launch(ctx, agent, ids, confirmed)
       local original = assert(store.load(ctx.review_file))
       local items = vim.deepcopy(original)
       local comments = {}
+      local uid = vim.fn.sha256(ctx.dir .. ":" .. uv.hrtime() .. ":" .. uv.os_getpid()):sub(1, 24)
       local now = require("locoreview.util").now_utc()
       for _, item in ipairs(items) do
         if selected[item.id] then
-          table.insert(comments, { id = item.id, file = item.file })
+          local expected = options and options.threads and options.threads[item.id]
+          if expected and expected ~= item.thread then
+            return nil, "A selected comment was replaced. Reopen the handoff to refresh it."
+          end
+          item.thread = item.thread or uid .. "-" .. item.id
+          table.insert(comments, { id = item.id, file = item.file, thread = item.thread })
           item.assigned_to, item.updated_at = agent.name, now
         end
       end
@@ -237,13 +301,13 @@ function M.launch(ctx, agent, ids, confirmed)
       while uv.fs_stat(M.directory(ctx, id)) do id = id + 1 end
       local dir = M.directory(ctx, id)
       vim.fn.mkdir(dir, "p", 448)
-      local run = { id = id, agent = agent.name, review_file = ctx.review_file, root = ctx.root,
-        status = "starting", started = os.time(), comments = comments }
+      local run = { id = id, uid = uid, agent = agent.name, review_file = ctx.review_file, root = ctx.root,
+        instructions = options and options.instructions, status = "starting", started = os.time(), comments = comments }
       local assigned = false
       local ok, err = pcall(function()
         save_json(dir .. "/run.json", run)
-        assert(fs.write(dir .. "/prompt.md", M.handoff(ids, ctx.review_file, ctx, registry.runs, run)), "Could not save handoff")
-        run.worker_pid, run.agent_pid = start_worker(ctx, dir, agent.command)
+        assert(fs.write(dir .. "/prompt.md", M.handoff(ids, ctx.review_file, ctx, registry.runs, run, options)), "Could not save handoff")
+        run.worker_pid, run.agent_pid, run.can_stop = start_worker(ctx, dir, agent.command)
         run.status = "running"
         assert(store.save(ctx.review_file, items))
         assigned = true
