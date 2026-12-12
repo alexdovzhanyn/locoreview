@@ -23,39 +23,29 @@ local function buffer_path()
   return vim.fn.fnamemodify(abs, ":.")
 end
 
-function M.refresh(items)
+function M.refresh(items, source_path)
+  local current_path = fs.review_file_path()
+  if source_path and source_path ~= current_path then return end
   require("locoreview.signs").refresh(items)
-  require("locoreview.qf").refresh()
-  require("locoreview.pr_view").refresh()
+  require("locoreview.qf").refresh(items, current_path)
+  require("locoreview.pr_view").refresh(items)
 end
 
-function M.add_at(file, line, end_line, line_ref)
+function M.add_at(file, line, end_line, line_ref, anchor)
   local path = review_path()
   if not path then return end
   local cfg = config.get()
   return ui.edit_comment({ severity = cfg.default_severity, file = file, line = line }, function(fields)
-    if not fs.ensure_file(path, "# Review Comments\n\n") then
-      ui.notify("failed to create review file", vim.log.levels.ERROR)
-      return false
-    end
-    local items, err = store.load(path)
-    if not items then
-      ui.notify(err, vim.log.levels.ERROR)
-      return false
-    end
+    fields.commit = git.head()
+    fields.anchor = anchor
     fields.file, fields.line, fields.end_line = file, line, end_line
     fields.line_ref, fields.status, fields.author = line_ref, "open", cfg.default_author
-    local next_items, inserted = store.insert(items, fields)
+    local next_items, inserted = store.add(path, fields)
     if not next_items then
       ui.notify(inserted, vim.log.levels.ERROR)
       return false
     end
-    local ok, save_err = store.save(path, next_items)
-    if not ok then
-      ui.notify(save_err, vim.log.levels.ERROR)
-      return false
-    end
-    M.refresh(next_items)
+    M.refresh(next_items, path)
     ui.notify("added " .. inserted.id)
     return true
   end)
@@ -80,7 +70,8 @@ local function add(opts)
       end
     end
   end
-  M.add_at(file, line, end_line)
+  local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  M.add_at(file, line, end_line, nil, require("locoreview.anchor").capture(lines, line, end_line))
 end
 
 function M.show_at(file, line, side)

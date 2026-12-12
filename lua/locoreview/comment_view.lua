@@ -1,5 +1,6 @@
 -- A focused, read-only comment browser. Actions always use the selected ID.
 local M = {}
+local replies = require("locoreview.replies")
 local fs = require("locoreview.fs")
 local store = require("locoreview.store")
 local ui = require("locoreview.ui")
@@ -22,16 +23,30 @@ function M.open(path, location)
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
   vim.wo[win].cursorline = true
-  local all = location ~= nil
+  local progress = require("locoreview.progress")
+  local ctx
+  if not location then ctx = require("locoreview.runs").context(fs.repo_root(), path) end
+  local all = location ~= nil or (progress.read(ctx, "filter") or {}).all == true
+  local items
   local rows, starts, visible = {}, {}, {}
 
   local function selected()
     if vim.api.nvim_win_is_valid(win) then return rows[vim.api.nvim_win_get_cursor(win)[1]] end
   end
-  local function matches(item)
-    if not all and item.status ~= "open" then return false end
-    return not location or (item.file == location.file and (item.line_ref or "new") == location.side
-      and location.line >= item.line and location.line <= (item.end_line or item.line))
+  local function visible_position(item, resolve)
+    if not all and item.status ~= "open" then return end
+    if location and location.ids then
+      local position = location.ids[item.id]
+      if position then return position.file, position.line or item.line end
+      return
+    end
+    if location and item.line_ref ~= location.side then return end
+    local line, file = resolve(item)
+    if not location then return file, line or item.line end
+    if file == location.file and line and location.line >= line
+      and location.line <= line + (item.end_line or item.line) - item.line then
+      return file, line
+    end
   end
   local function load()
     if not fs.exists(path) then return {} end
@@ -39,20 +54,22 @@ function M.open(path, location)
     if not items then ui.notify(err, vim.log.levels.ERROR) end
     return items
   end
-  local function render(items)
+  local function render()
     if not vim.api.nvim_win_is_valid(win) then return end
     local current = selected()
     local cursor = vim.api.nvim_win_get_cursor(win)[1]
     rows, starts, visible = {}, {}, {}
     local lines = {}
+    local resolve = require("locoreview.anchor").source_resolver()
     for _, item in ipairs(items) do
-      if matches(item) then
+      local file, line = visible_position(item, resolve)
+      if file then
         table.insert(visible, item)
         local first = #lines + 1
         table.insert(starts, first)
         if current and current.id == item.id then cursor = first end
-        local range = tostring(item.line) .. (item.end_line and "–" .. item.end_line or "")
-        table.insert(lines, string.format("## %s · %s:%s%s", item.id, item.file, range,
+        local range = tostring(line) .. (item.end_line and "–" .. (line + item.end_line - item.line) or "")
+        table.insert(lines, string.format("## %s · %s:%s%s", item.id, file, range,
           item.line_ref == "old" and " (removed)" or ""))
         table.insert(lines, string.format("%s · %s priority", item.status, item.severity))
         table.insert(lines, "")
@@ -60,6 +77,13 @@ function M.open(path, location)
         if item.requested_change ~= "" then
           vim.list_extend(lines, { "", "Requested change:" })
           vim.list_extend(lines, vim.split(item.requested_change, "\n", { plain = true }))
+        end
+        for index = #(item.replies or {}), 1, -1 do
+          local reply = item.replies[index]
+          vim.list_extend(lines, { "", reply.date })
+          for _, line in ipairs(replies.lines(reply)) do
+            vim.list_extend(lines, vim.split(line, "\n", { plain = true }))
+          end
         end
         table.insert(lines, "")
         for row = first, #lines do rows[row] = item end
@@ -74,10 +98,11 @@ function M.open(path, location)
     vim.api.nvim_win_set_cursor(win, { math.min(cursor, #lines), 0 })
   end
   local function refresh()
-    local items = load()
-    if items then
-      render(items)
-      require("locoreview.commands").refresh(items)
+    local loaded = load()
+    if loaded then
+      items = loaded
+      render()
+      require("locoreview.commands").refresh(items, path)
     end
   end
   local function close()
@@ -85,19 +110,14 @@ function M.open(path, location)
   end
   -- Reload for every mutation, including after an editor or confirmation dialog.
   local function mutate(id, operation, value)
-    local items = load()
-    if not items then return false end
-    local next_items, err = operation(items, id, value)
+    local next_items, err = store.mutate(path, id, operation, value)
     if not next_items then ui.notify(err, vim.log.levels.ERROR); return false end
-    local ok, save_err = store.save(path, next_items)
-    if not ok then ui.notify(save_err, vim.log.levels.ERROR); return false end
-    render(next_items)
-    require("locoreview.commands").refresh(next_items)
+    items = next_items
+    render()
+    require("locoreview.commands").refresh(items, path)
     return true
   end
-  local function map(key, callback, desc)
-    vim.keymap.set("n", key, callback, { buffer = buf, silent = true, desc = desc })
-  end
+  local map = require("locoreview.help").attach(win, "Comment commands", { { "/", "Search comments" } })
   local function on_item(key, callback, desc)
     map(key, function()
       local item = selected()
@@ -125,10 +145,12 @@ function M.open(path, location)
     end
     local root = require("locoreview.git").repo_root()
     if not root then return end
+    local line, file = require("locoreview.anchor").source_resolver()(item)
+    if not line then ui.notify("Comment needs reattachment in the working tree"); return end
     close()
     if vim.bo.buftype ~= "" then vim.cmd("tabnew") end
-    vim.cmd("edit " .. vim.fn.fnameescape(root .. "/" .. item.file))
-    vim.api.nvim_win_set_cursor(0, { math.min(item.line, vim.api.nvim_buf_line_count(0)), 0 })
+    vim.cmd("edit " .. vim.fn.fnameescape(root .. "/" .. file))
+    vim.api.nvim_win_set_cursor(0, { math.min(line, vim.api.nvim_buf_line_count(0)), 0 })
   end, "Go to source")
   local function jump(direction)
     local item = selected()
@@ -141,7 +163,11 @@ function M.open(path, location)
   end
   map("]c", function() jump(1) end, "Next comment")
   map("[c", function() jump(-1) end, "Previous comment")
-  map("a", function() all = not all; refresh() end, "Toggle open/all comments")
+  map("a", function()
+    all = not all
+    progress.write(ctx, "filter", { all = all })
+    render()
+  end, "Toggle open/all comments")
   map("R", refresh, "Refresh review")
   map("O", function()
     if not fs.ensure_file(path, "# Review Comments\n\n") then
@@ -156,28 +182,24 @@ function M.open(path, location)
     -- Capture this view's filters so later quickfix refreshes use the same scope.
     local included = {}
     for _, item in ipairs(visible) do included[item.id] = true end
-    require("locoreview.qf").populate(visible, function(item) return included[item.id] == true end)
+    require("locoreview.qf").populate(visible, function(item) return included[item.id] == true end, path)
     close()
     vim.cmd("copen")
   end, "Send visible comments to quickfix")
   map("p", function()
-    local items = visible
+    local visible_items = visible
     close()
-    require("locoreview.picker").open(items)
+    require("locoreview.picker").open(visible_items)
   end, "Pick a visible comment")
   map("S", function()
     local enabled = require("locoreview.signs").toggle()
     ui.notify("signs " .. (enabled and "enabled" or "disabled"))
   end, "Toggle signs")
-  map("?", function()
-    ui.notify("e edit · f resolve/reopen · Ctrl-G priority · d delete · Enter source · ]c/[c navigate · / search\n"
-      .. "a open/all · R refresh · O Markdown · Q quickfix · p picker · S signs · q close")
-  end, "Comment view help")
   map("q", close, "Close comments")
   map("<Esc>", close, "Close comments")
-  local items = load()
+  items = load()
   if not items then close(); return end
-  render(items)
+  render()
   return buf, win
 end
 

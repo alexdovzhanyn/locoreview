@@ -17,7 +17,10 @@ function M.load(path)
     return nil, "unable to read review file"
   end
 
-  return parser.parse(content)
+  local items, err = parser.parse(content)
+  if not items then return nil, err end
+  table.sort(items, function(a, b) return tonumber(a.id:sub(4)) < tonumber(b.id:sub(4)) end)
+  return items
 end
 
 function M.save(path, items)
@@ -80,6 +83,7 @@ function M.update(items, id, fields)
   local next = util.deepcopy(items or {})
   for _, item in ipairs(next) do
     if item.id == id then
+      if item.status ~= "open" and fields and fields.status == "open" then item.assigned_to = nil end
       for key, value in pairs(fields or {}) do
         item[key] = value
       end
@@ -140,12 +144,40 @@ function M.transition(items, id, new_status)
       if not types.is_valid_transition(item.status, new_status) then
         return nil, string.format("invalid transition: %s -> %s", item.status, tostring(new_status))
       end
+      if new_status == "open" then item.assigned_to = nil end
       item.status = new_status
       item.updated_at = util.now_utc()
       return next, item
     end
   end
   return nil, string.format("item not found: %s", tostring(id))
+end
+
+-- Reload on every action so delayed editors and pickers preserve other edits.
+local function transact(path, create, apply)
+  return fs.with_lock(path, function()
+    local items, err
+    local _, _, stat_error = vim.uv.fs_stat(path)
+    if create and stat_error == "ENOENT" then
+      items = {}
+    else
+      items, err = M.load(path)
+      if not items then return nil, err end
+    end
+    local updated, detail = apply(items)
+    if not updated then return nil, detail end
+    local saved, save_err = M.save(path, updated)
+    if not saved then return nil, save_err end
+    return updated, detail
+  end)
+end
+
+function M.add(path, fields)
+  return transact(path, true, function(items) return M.insert(items, fields) end)
+end
+
+function M.mutate(path, id, operation, value)
+  return transact(path, false, function(items) return operation(items, id, value) end)
 end
 
 function M.find_by_location(items, file, line)

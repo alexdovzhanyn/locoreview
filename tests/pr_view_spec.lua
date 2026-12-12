@@ -1,6 +1,6 @@
 describe("PR review", function()
   local pr, path, files, added
-  local original_parse
+  local original_parse, clipboard_file
   local function press(key)
     for _, map in ipairs(vim.api.nvim_buf_get_keymap(0, "n")) do
       if map.lhs == key then return map.callback() end
@@ -28,6 +28,36 @@ describe("PR review", function()
     pr.close()
     require("locoreview.git_diff").parse = original_parse
     vim.fn.delete(path)
+    if clipboard_file then
+      vim.fn.delete(clipboard_file)
+      clipboard_file = nil
+      vim.cmd("unlet! g:clipboard g:loaded_clipboard_provider")
+      vim.cmd("runtime autoload/provider/clipboard.vim")
+    end
+  end)
+  it("advertises commands and opens a bottom panel without moving the diff cursor", function()
+    local owner = vim.api.nvim_get_current_win()
+    local hint = vim.api.nvim_eval_statusline(vim.wo[owner].winbar, { winid = owner, use_winbar = true })
+    assert.matches("? Commands", hint.str, 1, true)
+    assert.matches("H Agent handoff", hint.str, 1, true)
+    vim.api.nvim_win_set_cursor(owner, { 4, 0 })
+    press("?")
+    local panel = vim.api.nvim_get_current_win()
+    local cfg = vim.api.nvim_win_get_config(panel)
+    assert.are.equal(owner, cfg.win)
+    assert.are.equal("SW", cfg.anchor)
+    assert.are.equal(vim.api.nvim_win_get_height(owner) - vim.fn.getwininfo(owner)[1].winbar, cfg.row)
+    assert.is_table(cfg.border)
+    local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    local text = table.concat(lines, "\n")
+    for _, action in ipairs({ "Add comment", "Manage comments", "Agent handoff", "Reattach", "Open source", "Next hunk", "Close review" }) do
+      assert.matches(action, text, 1, true)
+    end
+    assert.is_true(cfg.height >= #lines)
+    press("?")
+    assert.is_false(vim.api.nvim_win_is_valid(panel))
+    assert.are.equal(owner, vim.api.nvim_get_current_win())
+    assert.are.same({ 4, 0 }, vim.api.nvim_win_get_cursor(owner))
   end)
   it("clears stale diff lines when there are no changes", function()
     files = {}
@@ -43,19 +73,229 @@ describe("PR review", function()
     commands.add_at = original_add
     assert.are.same({ "old.lua", 2, "old" }, added)
   end)
-  it("shows badges only on the matching side of a diff", function()
+  -- Use legacy comments here so card rendering also exercises existing review files.
+  local function save_comments(fields)
     local store = require("locoreview.store")
-    local items = store.insert({}, {
-      file = "old.lua", line = 2, line_ref = "old", severity = "medium", status = "open", issue = "Check removal",
-    })
+    local items = {}
+    for _, overrides in ipairs(fields) do
+      items = assert(store.insert(items, vim.tbl_extend("force", {
+        file = "new.lua", line = 2, severity = "medium", status = "open",
+      }, overrides)))
+    end
     assert.is_true(store.save(path, items))
     pr.refresh()
-    local ns = vim.api.nvim_get_namespaces()["locoreview.pr"]
-    local badges = {}
-    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })) do
-      if mark[4].virt_text then table.insert(badges, mark[2]) end
+  end
+  it("restores source positions across reopen and keeps comparisons separate", function()
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    pr.close()
+    pr.open("main")
+    assert.are.equal(1, vim.fn.line("."))
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    pr.open(false)
+    assert.are.equal(3, vim.fn.line("."))
+    table.insert(files, 1, { file = "first", status = "binary", stats = { added = 0, removed = 0 }, hunks = {} })
+    pr.refresh()
+    assert.are.equal("-old", vim.api.nvim_get_current_line())
+    pr.open("main")
+    assert.are.equal("+new", vim.api.nvim_get_current_line())
+  end)
+  it("falls back to the next open comment when the saved line changes", function()
+    save_comments({ { issue = "Review this" } })
+    local original = vim.fn.readfile(path)
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    pr.close()
+    files[1].hunks[1].lines[1].text = "-changed"
+    pr.open(false)
+    assert.are.equal(4, vim.fn.line("."))
+    assert.are.same(original, vim.fn.readfile(path))
+  end)
+  it("wraps by open card row, including displaced comments, and preserves hunk keys", function()
+    save_comments({
+      { issue = "First" }, { issue = "Same line" },
+      { file = "old.lua", line_ref = "old", issue = "Closed", status = "fixed" },
+      { file = "absent.lua", issue = "Displaced" },
+    })
+    press("]c")
+    assert.are.equal(2, vim.fn.line("."))
+    press("]o")
+    assert.are.equal(4, vim.fn.line("."))
+    press("]o")
+    assert.matches("Needs reattachment", vim.api.nvim_get_current_line())
+    press("]o")
+    assert.are.equal(4, vim.fn.line("."))
+    press("[o")
+    assert.matches("Needs reattachment", vim.api.nvim_get_current_line())
+  end)
+  it("shows the comparison and escaped current path with virtual source numbers", function()
+    files[1].file = "100%ok.lua"
+    pr.open("main")
+    local bar = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true }).str
+    assert.matches("100%ok.lua", bar, 1, true)
+    assert.matches("main...HEAD", bar, 1, true)
+    local marks = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace("locoreview.pr"),
+      0, -1, { details = true })
+    local numbers = {}
+    for _, mark in ipairs(marks) do
+      if mark[4].virt_text then numbers[mark[2]+1] = mark[4].virt_text[1][1] end
     end
-    assert.are.same({ 2 }, badges)
+    assert.are.equal("2   │ ", numbers[3])
+    assert.are.equal("  2 │ ", numbers[4])
+  end)
+  it("copies all or selected IDs in diff order and returns to the same cursor", function()
+    clipboard_file = vim.fn.tempname()
+    local copy, paste = { "tee", clipboard_file }, { "cat", clipboard_file }
+    vim.g.clipboard = {
+      name = "test clipboard", cache_enabled = 0,
+      copy = { ["+"] = copy, ["*"] = copy }, paste = { ["+"] = paste, ["*"] = paste },
+    }
+    vim.cmd("unlet! g:loaded_clipboard_provider")
+    vim.cmd("runtime autoload/provider/clipboard.vim")
+    local function keys(sequence)
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(sequence, true, false, true), "mx", false)
+    end
+    save_comments({
+      { file = "absent.lua", issue = "Needs reattachment", status = "blocked" },
+      { issue = "Range\nMore details", end_line = 3 },
+      { file = "old.lua", line_ref = "old", issue = "Check removal", status = "fixed" },
+      { file = "README.md", line = 1, issue = "Outside this diff", status = "wontfix" },
+    })
+    local saved = vim.fn.readfile(path)
+    local owner = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_cursor(owner, { 4, 2 })
+    keys("H")
+    local panel = vim.api.nvim_get_current_win()
+    assert.are.equal(owner, vim.api.nvim_win_get_config(panel).win)
+    assert.matches("1 of 4 selected", vim.api.nvim_win_get_config(panel).title[1][1])
+    assert.matches("[ ] RV-0003  L2 (old)  fixed", vim.api.nvim_get_current_line(), 1, true)
+    keys("<Tab>")
+    local initial = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    assert.matches("Please review RV-0002 in", initial, 1, true)
+    keys("<Tab>a<C-s>")
+    local full = vim.fn.getreg("+")
+    assert.matches("RV-0003, RV-0002, RV-0001, RV-0004", full, 1, true)
+    assert.matches(path, full, 1, true)
+    assert.are.equal(owner, vim.api.nvim_get_current_win())
+    assert.are.same({ 4, 2 }, vim.api.nvim_win_get_cursor(owner))
+
+    keys("Haa<C-s>") -- An empty selection keeps the picker open and the clipboard intact.
+    assert.are_not.equal(owner, vim.api.nvim_get_current_win())
+    assert.are.equal(full, vim.fn.getreg("+"))
+    keys("a<Space>j")
+    assert.matches("[x] RV-0002  L2–3", vim.api.nvim_get_current_line(), 1, true)
+    keys("j<Space>k<Tab>")
+    local preview = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    keys("<C-s>")
+    local partial = vim.fn.getreg("+")
+    assert.are.equal(preview, partial)
+    assert.matches("RV-0002, RV-0004", partial, 1, true)
+    assert.is_nil(partial:find("RV-0001", 1, true))
+    assert.is_nil(partial:find("RV-0003", 1, true))
+    for _, cancel in ipairs({ "<C-c>", "q", "<Esc>" }) do
+      keys("H")
+      assert.matches("1 of 4 selected", vim.api.nvim_win_get_config(0).title[1][1])
+      keys("a" .. cancel)
+      assert.are.equal(owner, vim.api.nvim_get_current_win())
+      assert.are.same({ 4, 2 }, vim.api.nvim_win_get_cursor(owner))
+      assert.are.equal(partial, vim.fn.getreg("+"))
+    end
+    assert.are.same(saved, vim.fn.readfile(path))
+  end)
+  it("explains why open comments off the diff start unchecked", function()
+    save_comments({
+      { file = "absent.lua", issue = "missing" },
+      { file = "README.md", line = 1, issue = "existing" },
+    })
+    press("H")
+    assert.matches("0 of 2 selected", vim.api.nvim_win_get_config(0).title[1][1])
+    local rows = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    assert.matches("Needs reattachment  missing", rows, 1, true)
+    assert.matches("Outside this diff  existing", rows, 1, true)
+  end)
+  it("keeps an empty review in the diff without creating a file", function()
+    local owner = vim.api.nvim_get_current_win()
+    press("H")
+    assert.are.equal(owner, vim.api.nvim_get_current_win())
+    assert.are.equal(0, vim.fn.filereadable(path))
+  end)
+  local function cards_at(row)
+    local lines = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true })) do
+      for _, line in ipairs(mark[4].virt_lines or {}) do
+        assert.is_falsy(mark[4].virt_lines_above)
+        table.insert(lines, table.concat(vim.tbl_map(function(chunk) return chunk[1] end, line)))
+      end
+    end
+    return table.concat(lines, "\n")
+  end
+  it("expands compact cards on the cursor row and counts both sides of renames", function()
+    save_comments({ { issue = "Added" }, { file = "old.lua", line_ref = "old", issue = "Removed" } })
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    press("C")
+    assert.matches("▸ RV-0001", cards_at(4), 1, true)
+    assert.is_nil(cards_at(4):find("\n"))
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = 0 })
+    assert.matches("╭", cards_at(4))
+    assert.matches("▸", cards_at(3))
+    local select, label = vim.ui.select
+    vim.ui.select = function(rows, opts, callback)
+      label = opts.format_item(rows[1])
+      callback(rows[1])
+    end
+    press("F")
+    vim.ui.select = select
+    assert.are.equal("new.lua  +1 -1 · 2 open", label)
+    assert.are.equal(1, vim.fn.line("."))
+  end)
+  it("shows the removed-line comment below the old side only", function()
+    local before = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    save_comments({ { file = "old.lua", line_ref = "old", issue = "Check removal" } })
+    assert.matches("Check removal", cards_at(3), 1, true)
+    assert.are.equal("", cards_at(4))
+    assert.are.same(before, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+  end)
+  it("stacks comments once at the last visible line of a range", function()
+    table.insert(files[1].hunks[1].lines, { type = "add", text = "+next", new_line = 3 })
+    save_comments({ { issue = "Range issue", end_line = 5 }, { issue = "Second issue", line = 3 } })
+    assert.are.equal("", cards_at(4))
+    for _, issue in ipairs({ "Range issue", "Second issue" }) do
+      local _, count = cards_at(5):gsub(issue, "")
+      assert.are.equal(1, count, issue)
+    end
+  end)
+  it("resolves from inside a range and collapses its body", function()
+    table.insert(files[1].hunks[1].lines, { type = "add", text = "+next", new_line = 3 })
+    save_comments({ { issue = "Range issue", end_line = 3 } })
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    press("f")
+    assert.are.equal("fixed", require("locoreview.store").load(path)[1].status)
+    assert.is_truthy(cards_at(5):match("%S"))
+    assert.is_nil(cards_at(5):find("Range issue", 1, true))
+  end)
+  it("lets the reviewer choose which stacked comment to resolve", function()
+    save_comments({ { issue = "First issue" }, { issue = "Second issue" } })
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    local original = vim.ui.select
+    vim.ui.select = function(items, options, callback)
+      local label = options.format_item(items[2])
+      assert.matches("RV-0002", label, 1, true)
+      assert.matches("Second issue", label, 1, true)
+      callback(items[2])
+    end
+    local ok, err = pcall(press, "f")
+    vim.ui.select = original
+    assert(ok, err)
+    local items = require("locoreview.store").load(path)
+    assert.are.equal("open", items[1].status)
+    assert.are.equal("fixed", items[2].status)
+  end)
+  it("edits a single comment directly from its diff line", function()
+    save_comments({ { issue = "Original" } })
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    press("e")
+    vim.api.nvim_buf_set_lines(0, 0, 1, false, { "Revised" })
+    vim.fn.maparg("<C-s>", "n", false, true).callback()
+    assert.are.equal("Revised", require("locoreview.store").load(path)[1].issue)
   end)
   it("manages removed-line comments directly from the diff", function()
     local store = require("locoreview.store")

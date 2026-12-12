@@ -1,14 +1,13 @@
 # locoreview
 
-Local code review comments for Neovim. Add a comment where you're reading code,
-come back to it later, and keep the conversation in a repository-local Markdown file.
-No service, account, or runtime plugin dependency is required.
+Review Git diffs in Neovim, leave comments on code, and track fixes in `review.md`.
+Work through comments yourself or send them to a local agent and review its replies inline.
 
-Requires **Neovim 0.10+** and Git for diff review. Run Neovim from your repository.
+![Neovim diff with two review comments about missing options and blank search queries](doc/screenshots/diff.png)
 
 ## Install
 
-With lazy.nvim:
+Use Neovim 0.10+ and Git. Add this plugin spec to lazy.nvim.
 
 ```lua
 {
@@ -17,120 +16,94 @@ With lazy.nvim:
 }
 ```
 
-Or call `require("locoreview").setup({})` from your configuration.
-
-## Everyday workflow
-
-1. Press `<leader>ra` (`:ReviewAdd`) on a source line or a visual selection.
-2. Write your comment in the floating editor. A requested change is optional.
-   **Ctrl-S** saves, **Ctrl-G** cycles priority, and **Ctrl-C** cancels.
-   Escape returns to normal mode; `q` in normal mode also cancels.
-3. Press `<leader>rv` (`:ReviewShow`) to manage comments at the current line,
-   or `<leader>rl` (`:ReviewList`) to browse open comments across the repository.
-4. In either view, move to a comment and press `e` to edit or `f` to resolve it.
-   Press `a` to include resolved comments; `f` reopens a selected resolved comment.
-
-The editor supports multiline text. When editing an existing comment, **Ctrl-T**
-cycles its status (`open`, `fixed`, `blocked`, `wontfix`) before saving.
-Priority is stored as the existing `severity` field (`low`, `medium`, `high`).
-Failed saves keep the draft open. Comments are stored in `review.md`; you decide
-whether to commit it or add it to your repository's ignore rules.
-
-## Comment view
-
-Actions apply to the comment under the cursor, including when several comments
-share the same source line. The same view opens from `K` in a diff.
-The title shows the scope, open/all filter, and comment count.
-
-| Key | Action |
-| --- | --- |
-| `e` | Edit text, priority, and status in one editor |
-| `f` | Resolve an open comment, or reopen a non-open comment |
-| `Ctrl-G` | Cycle and save priority immediately |
-| `d` | Delete the selected comment after confirmation |
-| `Enter` | Go to the source (current-revision comments only) |
-| `]c` / `[c` | Next / previous comment, wrapping at the ends |
-| `/` | Search with Neovim's normal buffer search |
-| `a` | Toggle open/all comments within the current scope |
-| `R` | Reload comments and refresh signs and the diff |
-| `O` | Open the Markdown review file |
-| `Q` | Send the visible comments to quickfix |
-| `p` | Pick from the visible comments with an optional picker |
-| `S` | Toggle source signs |
-| `?` | Show shortcuts |
-| `q` / `Esc` | Close |
+With another plugin manager, call `require("locoreview").setup({})` after loading the plugin.
+Start Neovim in your repository. Agents are optional.
 
 ## Review a diff
 
-`:ReviewPR` opens staged and unstaged changes against HEAD. Pass a base explicitly,
-for example `:ReviewPR origin/main`, to review committed branch changes against
-the merge base. Untracked files are not included in Git's diff.
+1. Run `:ReviewPR` for staged and unstaged changes against HEAD, or
+   `:ReviewPR origin/main` for committed branch changes since the merge base.
+   Both exclude untracked files.
+2. Press `F` to pick a file. Move between hunks with `]c` and `[c`.
+3. Press `c` on a line, describe the issue, and optionally suggest a change.
+   **Ctrl-G** cycles priority, **Ctrl-S** saves, and **Ctrl-C** cancels.
+4. Jump between open comments with `]o` and `[o`. Press `K` to read the thread,
+   `e` to edit, or `f` to resolve or reopen. Press `C` to collapse other cards.
 
-| Key | Action |
-| --- | --- |
-| `c` | Add a comment on the diff line |
-| `K` | Read and manage comments on the diff line |
-| `L` | Browse repository comments |
-| `]f` / `[f` | Next / previous file |
-| `]c` / `[c` | Next / previous hunk |
-| `go` | Open the source in a new tab (current-revision lines only) |
-| `R` | Refresh |
-| `?` | Help |
-| `q` | Close |
+Press `R` to refresh, `?` for shortcuts, or `q` to close. Reopening the same diff
+restores your position. If a comment needs reattachment, press `r` on its new line.
 
-Removed-line comments retain their old path and revision marker. They are shown
-on the removed side of the diff, not on an unrelated line in the current file.
-Comments use fixed line numbers; they do not automatically follow later edits.
+## Comment from a source file
 
-## Commands
-
-Only four global commands and four normal-mode shortcuts are installed:
-
-| Command | Default key | Purpose |
+| Default key | Command | Action |
 | --- | --- | --- |
-| `[range]ReviewAdd` | `<leader>ra` (normal or visual) | Add a comment |
-| `ReviewShow` | `<leader>rv` | Manage comments at the source line |
-| `ReviewList` | `<leader>rl` | Browse and manage repository comments |
-| `ReviewPR [base_ref]` | `<leader>rP` | Browse a diff |
+| `<leader>ra` | `:ReviewAdd` | Comment on the current line or visual selection |
+| `<leader>rv` | `:ReviewShow` | Manage comments on this line |
+| `<leader>rl` | `:ReviewList` | Browse repository comments |
+| `<leader>rP` | `:ReviewPR` | Open the diff |
 
-For example, `:10,15ReviewAdd` comments on lines 10–15. Management actions and
-navigation live inside the views rather than in global commands or mappings.
+In the comment list, press `Enter` to visit the source, `a` to toggle open/all,
+or `f` to resolve or reopen. Press `e` to edit a comment and **Ctrl-T** to cycle
+its status before saving.
 
-## Configuration
+![Comment editor showing the line, priority, status, requested change, and save shortcuts](doc/screenshots/editor.png)
 
-```lua
-require("locoreview").setup({
-  review_file = "review.md",
-  default_severity = "medium", -- low, medium, high
-  default_author = nil,
-  base_branch = nil,           -- auto-detect for diff_only
-  diff_only = false,
-  ignore_whitespace = false,   -- hide whitespace-only changes in :ReviewPR
-  signs = { enabled = true, priority = 20 },
-  picker = { enabled = true, backend = "auto" },
-  keymaps = true,              -- false, or overrides such as { add = "<leader>ca" }
-})
-```
+## Hand comments to an agent
 
-The picker tries Telescope, fzf-lua, Snacks, then Neovim's built-in selection UI.
-Use `backend = "none"` for the built-in UI. All integrations are optional.
+Install and sign in to the Codex, Cursor, or Claude CLI you want to use.
+**Agents edit the current checkout.** Codex runs with workspace writes and no
+approval prompts, Cursor uses `--force --trust`, and Claude uses `acceptEdits`.
 
-## Upgrading from an earlier version
+1. In the diff, press `H` to open the handoff. On a comment with a reply,
+   `H` selects just that comment. Click **H Agent handoff** for the full checklist.
+2. Use **Space** to toggle comments, `i` to add instructions, and **Tab** to
+   inspect the prompt. Check the checkout and agent permissions.
+3. Press **Ctrl-S** to copy the prompt or **Ctrl-R** to run it. With multiple
+   agents, choose one from the picker. A single configured agent starts immediately.
 
-The interface has changed: use `:ReviewShow` and `:ReviewList` to manage comments,
-and `:ReviewPR` to review diffs. Existing review files remain readable. See
-`:help locoreview` for the current commands and configuration.
+![Handoff checklist with both comments selected and a live prompt preview for a demo command](doc/screenshots/handoff.png)
+
+Press `A` in the diff and `Enter` on a run to see live output or its final report.
+Press `s` and confirm to stop a run, or `R` to retry a failed, stopped, or
+interrupted run. Closing Neovim leaves agents running.
+
+<details>
+<summary>See the completed run report and transcript shortcuts</summary>
+
+![Demo run report with both outcomes, changed files, checks, and shortcuts for the transcript and checkout diff](doc/screenshots/report.png)
+
+Press `t` to switch between the report and transcript, or `r` for raw output.
+
+</details>
+
+## Verify a fix
+
+1. Press `c` on a report entry to jump to its comment. The card shows the
+   latest reply. Press `T` for the transcript or `K` for earlier attempts.
+2. Press `D` to inspect the reported file in the checkout diff. It includes
+   your edits and changes from other runs. Verify the agent’s reported checks.
+3. Press `f` to resolve the comment, or `H` then `i` to request another pass.
+   **Ready for review** leaves the decision to you.
+
+![Updated diff with the selected comment’s reply and checks expanded and the second comment collapsed in compact mode](doc/screenshots/reply.png)
+
+## Storage and configuration
+
+Set `ignore_whitespace = true` in `setup()` to hide whitespace-only changes in `:ReviewPR`.
+
+`review.md` includes code excerpts, comments, handoff instructions, and replies.
+Choose whether to commit or ignore it. Run logs and cursor positions stay in
+Neovim’s local state directory.
+
+See [the help file](doc/locoreview.txt) or `:help locoreview` for all shortcuts,
+custom agents, and configuration. The [preset commands](lua/locoreview/config.lua)
+show the exact CLI arguments.
 
 ## Development
 
-Production code lives in `lua/locoreview`: parsing and formatting, persistence,
-commands, comment UI, and diff rendering are separate modules. Tests run in isolated
-Neovim processes, with real editor tests for the composer, diff view, and file saves.
+Plenary is only required for tests.
 
 ```sh
 git clone --depth 1 https://github.com/nvim-lua/plenary.nvim .deps/plenary.nvim
 make test
 ```
-
-Plenary is a test-only dependency. Set `PLENARY_PATH` to use an existing checkout.
-CI runs the same test command. See `:help locoreview` for the command reference.

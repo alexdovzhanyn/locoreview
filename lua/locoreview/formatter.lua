@@ -12,7 +12,7 @@ local function append_block(lines, key, text)
     for line in (value .. "\n"):gmatch("([^\n]*)\n") do
       -- Escape structural markers so multiline Markdown cannot split an item.
       if line:match("^\\") or line:match("^%-%-%-%s*$")
-        or line:match("^##%s+RV%-%d+%s*$") or line:match("^requested_change:%s*$") then
+        or line:match("^###?%s+RV%-%d+%s*$") or line:match("^requested_change:%s*$") or line:match("^agent_reply: ") then
         line = "\\" .. line
       end
       table.insert(lines, line)
@@ -29,18 +29,31 @@ function M.format(items)
     return id_number(a.id) < id_number(b.id)
   end)
 
-  local lines = { "# Review Comments", "" }
+  -- Keep legacy comments at the top. Revisiting a commit reuses its section.
+  local sections, groups = { "" }, { [""] = {} }
   for _, item in ipairs(sorted) do
-    table.insert(lines, "## " .. item.id)
+    local key = item.commit or ""
+    if not groups[key] then
+      groups[key] = {}
+      table.insert(sections, key)
+    end
+    table.insert(groups[key], item)
+  end
+  local lines = { "# Review Comments", "" }
+  local function append_item(item)
+    table.insert(lines, (item.commit and "### " or "## ") .. item.id)
     table.insert(lines, "file: " .. tostring(item.file or ""))
     table.insert(lines, "line: " .. tostring(item.line or ""))
     table.insert(lines, "end_line: " .. (item.end_line and tostring(item.end_line) or ""))
+    if item.anchor then table.insert(lines, "anchor: " .. vim.json.encode(item.anchor)) end
     if item.line_ref == "old" then
       table.insert(lines, "line_ref: old")
     end
     table.insert(lines, "severity: " .. tostring(item.severity or ""))
     table.insert(lines, "status: " .. tostring(item.status or ""))
     table.insert(lines, "author: " .. (item.author or ""))
+    if item.thread then table.insert(lines, "thread: " .. item.thread) end
+    if item.assigned_to then table.insert(lines, "assigned_to: " .. item.assigned_to) end
     table.insert(lines, "created_at: " .. tostring(item.created_at or ""))
     table.insert(lines, "updated_at: " .. tostring(item.updated_at or ""))
     table.insert(lines, "")
@@ -48,10 +61,20 @@ function M.format(items)
     table.insert(lines, "")
     append_block(lines, "requested_change", item.requested_change or "")
     table.insert(lines, "")
+    for _, reply in ipairs(item.replies or {}) do
+      table.insert(lines, "agent_reply: " .. vim.json.encode(reply))
+    end
     table.insert(lines, "---")
     table.insert(lines, "")
   end
 
+  for _, key in ipairs(sections) do
+    if key ~= "" then
+      table.insert(lines, "## Commit " .. key)
+      table.insert(lines, "")
+    end
+    for _, item in ipairs(groups[key]) do append_item(item) end
+  end
   return table.concat(lines, "\n")
 end
 
